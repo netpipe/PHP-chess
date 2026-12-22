@@ -351,8 +351,8 @@ function game_by_code(string $c):?array{ $s=DB()->prepare('SELECT * FROM games W
 function seat_color(array $g,int $uid):?string{ if((int)$g['white']===$uid)return 'w'; if((int)$g['black']===$uid)return 'b'; return null; }
 function rep_key(array $st):string{ return Eng::boardStr($st['b']).'|'.$st['t'].'|'.$st['c'].'|'.$st['ep']; }
 function game_save(array $g):void{
-  DB()->prepare('UPDATE games SET status=?,white=?,black=?,ai_level=?,ai_color=?,fen=?,moves=?,rep=?,cw=?,cb=?,turn_at=?,last_mv=?,started=?,ended=?,result=?,reason=?,winner=?,dw=?,db=?,pw=?,pb=?,draw_by=? WHERE id=?')
-    ->execute([$g['status'],$g['white'],$g['black'],$g['ai_level'],$g['ai_color'],$g['fen'],$g['moves'],$g['rep'],$g['cw'],$g['cb'],$g['turn_at'],$g['last_mv'],$g['started'],$g['ended'],$g['result'],$g['reason'],$g['winner'],$g['dw'],$g['db'],$g['pw'],$g['pb'],$g['draw_by'],$g['id']]);
+  DB()->prepare('UPDATE games SET status=?,white=?,black=?,ai_level=?,ai_color=?,fen=?,moves=?,rep=?,cw=?,cb=?,turn_at=?,last_mv=?,started=?,ended=?,result=?,reason=?,winner=?,dw=?,db=?,pw=?,pb=?,draw_by=?,demo=? WHERE id=?')
+    ->execute([$g['status'],$g['white'],$g['black'],$g['ai_level'],$g['ai_color'],$g['fen'],$g['moves'],$g['rep'],$g['cw'],$g['cb'],$g['turn_at'],$g['last_mv'],$g['started'],$g['ended'],$g['result'],$g['reason'],$g['winner'],$g['dw'],$g['db'],$g['pw'],$g['pb'],$g['draw_by'],(int)($g['demo']??0),$g['id']]);
 }
 function make_game(array $creator,array $p):array{
   $v=in_array($p['variant']??'standard',VARIANTS,true)?$p['variant']:'standard';
@@ -490,6 +490,18 @@ function tick_game(array &$g):void{
   $ck=$st['t']==='w'?'cw':'cb';
   if($g[$ck]-$elapsed<=0){ tx_begin(); finish_game($g,Eng::other($st['t']),'timeout'); DB()->commit(); }
 }
+// Exhibition pace: each bot move waits 20-30 s (fixed per move, so every spectator sees the same timing).
+const DEMO_MIN_MS=20000, DEMO_MAX_MS=30000;
+function demo_delay(array $g):int{ $n=count(json_decode($g['moves'],true)?:[]); return DEMO_MIN_MS+(int)(crc32($g['id'].'|'.$n)%(DEMO_MAX_MS-DEMO_MIN_MS+1)); }
+function demo_due(array $g):bool{ return (int)$g['demo']&&$g['status']==='active'&&now_ms()-(int)$g['last_mv']>demo_delay($g); }
+function demo_step(int $id):void{
+  tx_begin(); $g=game_load($id);
+  if($g&&demo_due($g)){
+    $st=Eng::parse($g['fen']);$m=Eng::aiMove($st,$g['variant'],1);
+    if($m)commit_move($g,$m,min(demo_delay($g),max(0,(int)$g[$st['t']==='w'?'cw':'cb']-1000)));
+  }
+  DB()->commit();
+}
 function sweep_hall():void{
  try{
   $now=now_ms();
@@ -502,12 +514,7 @@ function sweep_hall():void{
     if((int)$g[$ck]-($now-(int)$g['turn_at'])<=0){ tx_begin(); finish_game($g,Eng::other($st['t']),'timeout'); DB()->commit(); }
   }
   foreach(DB()->query("SELECT * FROM games WHERE demo=1 AND status='active'")->fetchAll(PDO::FETCH_ASSOC) as $g){
-    if($now-(int)$g['last_mv']>4500){
-      tx_begin();
-      $st=Eng::parse($g['fen']);$m=Eng::aiMove($st,$g['variant'],1);
-      if($m)commit_move($g,$m,min(4500,max(0,(int)$g[$st['t']==='w'?'cw':'cb']-1000)));
-      DB()->commit();
-    }
+    if(demo_due($g))demo_step((int)$g['id']);
   }
   $demoLive=(int)DB()->query("SELECT COUNT(*) FROM games WHERE demo=1 AND status='active'")->fetchColumn();
   if($demoLive===0&&(int)meta_get('demo_at')<$now-15000){
@@ -518,7 +525,8 @@ function sweep_hall():void{
       tx_begin();
       $g=make_game($houses[0],['variant'=>VARIANTS[$cycle%3],'base'=>600,'inc'=>0,'opp'=>'human','side'=>'w','rated'=>false,'wager'=>0]);
       $g['black']=(int)$houses[1]['id'];$g['demo']=1;$g['ai_level']=1;$g['ai_color']='w';$g['status']='active';$g['started']=$now;
-      game_save($g);
+      $g['base']=1800;$g['cw']=$g['cb']=1800000;   // 30 min each: room for the slow 20-30 s exhibition pace (not a lobby time control)
+      game_save($g); DB()->prepare('UPDATE games SET base=1800 WHERE id=?')->execute([$g['id']]);
       for($i=0;$i<4&&$g['status']==='active';$i++){ $st=Eng::parse($g['fen']);$m=Eng::aiMove($st,$g['variant'],1); if($m)commit_move($g,$m,800); }
       chat_add((int)$g['id'],null,'','Exhibition table — the house regulars are playing. Spectators welcome.','system');
       DB()->commit();
@@ -745,10 +753,7 @@ if($api!==null){
       }
       case 'game':{ if(!$U)aerr('No session',401);
         $g=game_load((int)($_GET['id']??0)); if(!$g)aerr('No such table');
-        if((int)$g['demo']&&$g['status']==='active'&&now_ms()-(int)$g['last_mv']>4500){
-          tx_begin(); $st=Eng::parse($g['fen']);$m=Eng::aiMove($st,$g['variant'],1);
-          if($m)commit_move($g,$m,min(4500,max(0,(int)$g[$st['t']==='w'?'cw':'cb']-1000))); DB()->commit();
-        }
+        if(demo_due($g)){ demo_step((int)$g['id']); $g=game_load((int)$g['id']); }   // watching moves the exhibition along
         if(!(int)$g['demo']&&$g['status']==='active'&&$g['ai_color']&&Eng::parse($g['fen'])['t']===$g['ai_color']){   // safe: re-checked inside the locked transaction
           tx_begin(); $g=game_load((int)$g['id']);
           if($g['status']==='active'&&$g['ai_color']&&Eng::parse($g['fen'])['t']===$g['ai_color'])engine_reply($g);
@@ -1836,7 +1841,8 @@ function promoOutside(e){if(S.promo&&!S.promo.contains(e.target)){closePromo();}
 function closePromo(){if(S.promo){S.promo.remove();S.promo=null;}}
 async function sendMove(m){
   if(S.pending)return;S.pending=true;
-  const el=pieceMap.get(m.f);if(el){setPiecePos(el,m.t);pieceMap.delete(m.f);pieceMap.set(m.t,el);}
+  const el=pieceMap.get(m.f);if(el){const taken=pieceMap.get(m.t);if(taken&&taken!==el){taken.classList.add('gone');setTimeout(()=>taken.remove(),200);}
+    setPiecePos(el,m.t);pieceMap.delete(m.f);pieceMap.set(m.t,el);}
   S.sel=-1;renderHighlights();
   const ply=S.have;
   try{
@@ -1876,7 +1882,7 @@ boardEl.addEventListener('pointercancel',()=>{if(S.drag){S.drag.ghost.remove();S
 /* ═════════ game view ═════════ */
 async function openGame(id){
   S.gameId=id;S.game=null;S.have=0;S.chatSince=0;S.review=-1;S.resultShown=false;S.sel=-1;S.movesRendered=0;S.lastTickSec=-1;
-  pieceMap.forEach(el=>el.remove());pieceMap=new Map();
+  pcEl.innerHTML='';pieceMap=new Map();
   $('game-chat').innerHTML='';$('moveslist').innerHTML='<div class="empty">No moves yet — White to open.</div>';
   $('resultbar').classList.remove('on');$('drawbar').classList.remove('on');closePromo();
   try{
@@ -2012,7 +2018,7 @@ function updateReview(){
   else{rb.classList.remove('on');}
 }
 $('btn-live').onclick=()=>{S.review=-1;renderGame(null);};
-$('btn-flip').onclick=()=>{S.flip=!S.flip;pieceMap.forEach(el=>el.remove());pieceMap=new Map();buildSquares();renderBoard(false,null);sizeBoard();};
+$('btn-flip').onclick=()=>{S.flip=!S.flip;pcEl.innerHTML='';pieceMap=new Map();buildSquares();renderBoard(false,null);sizeBoard();};
 $('sel-theme').value=S.theme;
 $('sel-theme').onchange=()=>{S.theme=$('sel-theme').value;localStorage.setItem('gh_theme',S.theme);document.body.dataset.board=S.theme==='auto'?(S.game?S.game.variant:'standard'):S.theme;};
 $('btn-share').onclick=()=>{if(S.game)showInvite(S.game.code,S.game.status==='open');};
