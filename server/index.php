@@ -29,6 +29,15 @@ const DIR=__DIR__.'/data';
 if(!is_dir(DIR)){ mkdir(DIR,0775,true); file_put_contents(DIR.'/.htaccess',"Require all denied\nDeny from all\n"); file_put_contents(DIR.'/index.html',''); }
 if(!file_exists(DIR.'/secret.key')) file_put_contents(DIR.'/secret.key',bin2hex(random_bytes(32)));
 define('KEY',hex2bin(trim(file_get_contents(DIR.'/secret.key'))));
+
+/* ===== SETTINGS you may want to change ===== */
+const BOT_MOVE_MIN_SEC=8;        // exhibition (bot vs bot) tables: each bot move waits between MIN and MAX seconds
+const BOT_MOVE_MAX_SEC=12;       //   (8-12 = about 10 s a move; both equal = a fixed pace)
+const ABANDON_CLAIM_HOURS=24;    // untimed games: the waiting player may claim the win after this many hours without a move
+const ABANDON_AUTO_HOURS=72;     //   ... and the site settles it by itself after this many hours
+/* ========================================== */
+const DEMO_MIN_MS=BOT_MOVE_MIN_SEC*1000, DEMO_MAX_MS=BOT_MOVE_MAX_SEC*1000;
+const ABANDON_CLAIM_MS=ABANDON_CLAIM_HOURS*3600000, ABANDON_AUTO_MS=ABANDON_AUTO_HOURS*3600000;
 function DB():PDO{ static $p=null; if(!$p){ $p=new PDO('sqlite:'.DIR.'/gambit.sqlite'); $p->setAttribute(PDO::ATTR_ERRMODE,PDO::ERRMODE_EXCEPTION); $p->exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;'); } return $p; }
 DB()->exec("
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE COLLATE NOCASE,pass TEXT,tok_hash TEXT UNIQUE,tok_enc TEXT,rating INTEGER DEFAULT 1200,gp INTEGER DEFAULT 0,w INTEGER DEFAULT 0,l INTEGER DEFAULT 0,d INTEGER DEFAULT 0,credits INTEGER DEFAULT 1000,house INTEGER DEFAULT 0,ai INTEGER DEFAULT 0,created INTEGER,seen INTEGER,ip TEXT,cip TEXT,faucet INTEGER DEFAULT 0,chat_at INTEGER DEFAULT 0);
@@ -389,12 +398,18 @@ function make_game(array $creator,array $p):array{
   return $g;
 }
 function tc_label(array $g):string{ $b=(int)$g['base'];$i=(int)$g['inc']; if(!$b)return 'Untimed'; return intdiv($b,60).'+'.$i; }
+// Untimed games (no clock) that someone walks away from: after ABANDON_CLAIM_MS without a move the waiting
+// player may claim the win (abort + refunds if fewer than 2 moves); after ABANDON_AUTO_MS the site settles it.
+function abandon_wait_ms(array $g):?int{   // ms until the player NOT to move may claim; null = rule doesn't apply
+  if($g['status']!=='active'||(int)$g['base']>0||(int)$g['demo']||$g['ai_color'])return null;
+  return max(0,(int)$g['turn_at']+ABANDON_CLAIM_MS-now_ms());
+}
 function finish_game(array &$g,?string $winnerColor,string $reason):void{
   $claim=DB()->prepare("UPDATE games SET ended=? WHERE id=? AND status=? AND status IN ('open','active') AND ended IS NULL");
   $claim->execute([now_ms(),$g['id'],$g['status']]);
   if($claim->rowCount()!==1){ $g=game_load((int)$g['id'])??$g; return; }   // someone else already ended it
   $moves=json_decode($g['moves'],true); $n=count($moves); $prior=$g['status'];
-  if(in_array($reason,['timeout','resignation'],true)&&$n<2)$reason='abort';
+  if(in_array($reason,['timeout','resignation','abandonment'],true)&&$n<2)$reason='abort';
   $g['ended']=now_ms();$g['draw_by']=null;
   if($reason==='abort'||$reason==='cancelled'){
     $g['status']='aborted';$g['result']=null;$g['reason']=$reason;
@@ -444,7 +459,7 @@ function finish_game(array &$g,?string $winnerColor,string $reason):void{
   game_save($g);
 }
 function reason_label(string $r):string{
-  return ['checkmate'=>'checkmate','explosion'=>'king detonation','lost-all'=>'total surrender','stalemate'=>'stalemate','resignation'=>'resignation','timeout'=>'the flag falling','agreement'=>'agreement','fifty'=>'the fifty-move rule','repetition'=>'threefold repetition','material'=>'insufficient material','bare'=>'bare kings','abort'=>'abort','cancelled'=>'cancellation','expired'=>'expiry'][$r]??$r;
+  return ['checkmate'=>'checkmate','explosion'=>'king detonation','lost-all'=>'total surrender','stalemate'=>'stalemate','resignation'=>'resignation','abandonment'=>'abandonment (the other player was away)','timeout'=>'the flag falling','agreement'=>'agreement','fifty'=>'the fifty-move rule','repetition'=>'threefold repetition','material'=>'insufficient material','bare'=>'bare kings','abort'=>'abort','cancelled'=>'cancellation','expired'=>'expiry'][$r]??$r;
 }
 function elo_delta(int $ra,int $rb,float $sa,int $gp):int{ $e=1/(1+10**(($rb-$ra)/400)); $k=$gp<12?40:24; return (int)round($k*($sa-$e)); }
 function commit_move(array &$g,array $m,int $elapsed):array{
@@ -491,8 +506,7 @@ function tick_game(array &$g):void{
   if($g[$ck]-$elapsed<=0){ tx_begin(); finish_game($g,Eng::other($st['t']),'timeout'); DB()->commit(); }
 }
 // Exhibition pace: each bot move waits 20-30 s (fixed per move, so every spectator sees the same timing).
-const DEMO_MIN_MS=20000, DEMO_MAX_MS=30000;
-function demo_delay(array $g):int{ $n=count(json_decode($g['moves'],true)?:[]); return DEMO_MIN_MS+(int)(crc32($g['id'].'|'.$n)%(DEMO_MAX_MS-DEMO_MIN_MS+1)); }
+function demo_delay(array $g):int{ $n=count(json_decode($g['moves'],true)?:[]); return DEMO_MIN_MS+(int)(crc32($g['id'].'|'.$n)%max(1,DEMO_MAX_MS-DEMO_MIN_MS+1)); }   // max(1,..): MAX below MIN just means MIN
 function demo_due(array $g):bool{ return (int)$g['demo']&&$g['status']==='active'&&now_ms()-(int)$g['last_mv']>demo_delay($g); }
 function demo_step(int $id):void{
   tx_begin(); $g=game_load($id);
@@ -515,6 +529,15 @@ function sweep_hall():void{
   }
   foreach(DB()->query("SELECT * FROM games WHERE demo=1 AND status='active'")->fetchAll(PDO::FETCH_ASSOC) as $g){
     if(demo_due($g))demo_step((int)$g['id']);
+  }
+  foreach(DB()->query("SELECT id FROM games WHERE status='active' AND base=0 AND demo=0 AND turn_at<".($now-ABANDON_AUTO_MS))->fetchAll(PDO::FETCH_ASSOC) as $row){
+    tx_begin(); $g=game_load((int)$row['id']);
+    if($g&&$g['status']==='active'&&(int)$g['base']===0&&(int)$g['turn_at']<now_ms()-ABANDON_AUTO_MS){
+      $toMove=Eng::parse($g['fen'])['t'];
+      if($g['ai_color'])finish_game($g,null,'abort');   // a game vs the computer left alone: just close it (no money)
+      else { chat_add((int)$g['id'],null,'','No move for '.(ABANDON_AUTO_MS/3600000).' hours - the game was settled automatically.','system'); finish_game($g,Eng::other($toMove),'abandonment'); }
+    }
+    DB()->commit();
   }
   $demoLive=(int)DB()->query("SELECT COUNT(*) FROM games WHERE demo=1 AND status='active'")->fetchColumn();
   if($demoLive===0&&(int)meta_get('demo_at')<$now-15000){
@@ -568,7 +591,7 @@ function build_state(array $g,?array $me,int $have,int $chatSince):array{
     'rated'=>(int)$g['rated'],'wager'=>(int)$g['wager'],'priv'=>(int)$g['priv'],'demo'=>(int)$g['demo'],'status'=>$g['status'],
     'turn'=>$st['t'],'board'=>$board,'ck'=>$ck,'legal'=>$legal,'moves'=>$slice,'len'=>$len,'reset'=>$reset,
     'w'=>user_pub($wu),'b'=>user_pub($bu),'my'=>$myColor??'spec','cw'=>max(0,$cw),'cb'=>max(0,$cb),'now'=>$now,
-    'draw_by'=>$g['draw_by']?(int)$g['draw_by']:null,'result'=>$g['result'],'reason'=>$g['reason'],
+    'draw_by'=>$g['draw_by']?(int)$g['draw_by']:null,'claim_in'=>($myColor&&$myColor!==$st['t'])?abandon_wait_ms($g):null,'result'=>$g['result'],'reason'=>$g['reason'],
     'winner'=>$g['winner']?(int)$g['winner']:null,'dw'=>(int)$g['dw'],'db'=>(int)$g['db'],'pw'=>(int)$g['pw'],'pb'=>(int)$g['pb'],
     'specs'=>$specs,'ai_level'=>$g['ai_level']?(int)$g['ai_level']:null,'ai_color'=>$g['ai_color'],
     'chat'=>chat_rows((int)$g['id'],$chatSince),
@@ -787,6 +810,17 @@ if($api!==null){
         $c=seat_color($g,(int)$U['id']); if(!$c)aerr('You are not seated here');
         tx_begin(); $g=game_load((int)$g['id']); if($g['status']!=='active')aerr('The game is already over',409);
         finish_game($g,Eng::other($c),'resignation'); DB()->commit();
+        jout(['ok'=>true]);
+      }
+      case 'claim_win':{ need_post(); if(!$U)aerr('No session',401); csrf_check($U);   // ('claim' = claiming a guest account)
+        $g=game_load((int)($in['id']??0)); if(!$g||$g['status']!=='active')aerr('No live game');
+        $c=seat_color($g,(int)$U['id']); if(!$c)aerr('You are not seated here');
+        tx_begin(); $g=game_load((int)$g['id']); if($g['status']!=='active')aerr('The game is already over',409);
+        if(Eng::parse($g['fen'])['t']===$c)aerr('It is your move - you can only claim while waiting for your opponent');
+        $wait=abandon_wait_ms($g); if($wait===null)aerr('Only untimed games can be claimed (timed games end on the clock)');
+        if($wait>0)aerr('You can claim '.ceil($wait/3600000).' h from now ('.(ABANDON_CLAIM_MS/3600000).' h after their last move)');
+        chat_add((int)$g['id'],null,'','Win claimed: no move for '.(ABANDON_CLAIM_MS/3600000).' hours.','system');
+        finish_game($g,$c,'abandonment'); DB()->commit();
         jout(['ok'=>true]);
       }
       case 'abort':{ need_post(); if(!$U)aerr('No session',401); csrf_check($U);
@@ -1402,6 +1436,7 @@ footer{max-width:1440px;margin:0 auto;padding:26px 20px;color:var(--muted);font-
         <span class="sp"></span>
         <button class="btn ghost sm" id="btn-draw">½ Draw</button>
         <button class="btn danger sm" id="btn-abort" style="display:none">Abort</button>
+        <button class="btn pri sm" id="btn-claimwin" style="display:none" title="Your opponent has not moved for 24 hours">Claim win</button>
         <button class="btn danger sm" id="btn-resign">⚑ Resign</button>
         <button class="btn ghost sm" id="btn-leave">Leave</button>
       </div>
@@ -1986,6 +2021,7 @@ function renderGame(lastRemote){
   $('btn-resign').style.display=seated&&g.status==='active'?'':'none';
   $('btn-draw').style.display=seated&&g.status==='active'&&!g.ai_color?'':'none';
   $('btn-abort').style.display=seated&&g.status==='active'&&g.len<2?'':'none';
+  $('btn-claimwin').style.display=seated&&g.status==='active'&&g.claim_in===0?'':'none';
   $('btn-share').style.display=g.status!=='finished'&&g.status!=='aborted'?'':'none';
   /* waiting overlay */
   const waiting=g.status==='open'&&seated;
@@ -2025,6 +2061,7 @@ $('btn-share').onclick=()=>{if(S.game)showInvite(S.game.code,S.game.status==='op
 $('wait-copy').onclick=()=>{if(S.game)copyText(inviteURL(S.game.code));};
 $('wait-cancel').onclick=async()=>{try{await api('cancel',{id:S.gameId});toast('Table cancelled — wager refunded','info');S.gameId=null;S.game=null;meChips();show('lobby');pollLobby(true);}catch(e){toast(e.message,'error');}};
 let resignArm=0;
+$('btn-claimwin').onclick=async()=>{if(!confirm('Your opponent has not moved for a day. Claim the win?'))return;try{await api('claim_win',{id:S.gameId});pollGame(true);}catch(e){toast(e.message,'error');}};
 $('btn-resign').onclick=async()=>{
   if(Date.now()-resignArm>3000){resignArm=Date.now();$('btn-resign').textContent='Sure?';setTimeout(()=>{$('btn-resign').textContent='⚑ Resign';},3000);return;}
   $('btn-resign').textContent='⚑ Resign';
@@ -2204,7 +2241,7 @@ const ENDPOINTS=[
 ['POST','cancel','id','Cancel your open table; escrow refunded.'],
 ['GET','game','id, have, chat_since','State + move slice since have + clocks + legal (your turn) + table chat. Poll ~1s.'],
 ['POST','move','id, f, t, p, ply, chat_since','f/t: square index or "e2". p: promo q/r/b/n(/k suicide). ply must equal your move count.'],
-['POST','resign','id','Resign (<2 plies → abort, refunds).'],['POST','abort','id','Abort before both sides move.'],
+['POST','claim_win','id','Untimed game, opponent to move and away 24 h: claim the win (<2 plies → abort, refunds). Settled automatically after 72 h.'],['POST','resign','id','Resign (<2 plies → abort, refunds).'],['POST','abort','id','Abort before both sides move.'],
 ['POST','draw','id, act: offer|accept|decline','Draw negotiation. Engines decline.'],
 ['POST','rematch','id','Same settings, colours swapped; engine/house accepts instantly.'],
 ['GET','ranks','—','Top 25 ladder + last 20 verdicts + your rank.'],

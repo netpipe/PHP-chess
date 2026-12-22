@@ -141,7 +141,7 @@ static QColor vColor(const QString& v){ return v=="atomic"?C_ember:(v=="antiches
 static QString reasonText(const QString& r){
     if(r=="checkmate")return "Checkmate"; if(r=="explosion")return "King detonated";
     if(r=="lost-all")return "All pieces surrendered"; if(r=="stalemate")return "Stalemate";
-    if(r=="resignation")return "Resignation"; if(r=="timeout")return "Flag fell";
+    if(r=="resignation")return "Resignation"; if(r=="abandonment")return "Opponent away (abandoned)"; if(r=="timeout")return "Flag fell";
     if(r=="agreement")return "Draw agreed"; if(r=="fifty")return "Fifty-move rule";
     if(r=="repetition")return "Threefold repetition"; if(r=="material")return "Insufficient material";
     if(r=="bare")return "Bare kings"; if(r=="abort")return "Aborted"; if(r=="cancelled")return "Cancelled";
