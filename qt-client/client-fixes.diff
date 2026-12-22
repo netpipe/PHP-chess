@@ -1,0 +1,57 @@
+--- main.cpp.orig	2026-12-22 08:26:03.224946558 +0000
++++ main.cpp	2026-12-22 08:27:42.000861133 +0000
+@@ -723,7 +723,7 @@
+     }
+     void setActiveFn(std::function<bool()> f){ activeFn=f; }
+     void open(int id){
+-        gameId=id; g=QJsonObject(); allMoves.clear(); have=0; chatSince=0; review=-1;
++        gameId=id; g=QJsonObject(); allMoves=QJsonArray(); have=0; chatSince=0; review=-1;
+         resultShown=false; orientationSet=false; movesRendered=0; pending=false; lastTickSec=-1;
+         moves->setRowCount(0); chat->clear();
+         resultBanner->hide(); drawBar->hide(); reviewBar->hide();
+@@ -930,7 +930,7 @@
+         board->setTheme(key);
+     }
+     void renderEmpty(){
+-        g=QJsonObject(); allMoves.clear(); have=0;
++        g=QJsonObject(); allMoves=QJsonArray(); have=0;
+         board->setContent(QString(64,'.'),-1,-1,-1,QJsonArray(),false);
+         board->waitingText="No table open — set one in the lobby";
+         topPlate->setUser(QJsonObject(),"",'b',false,false,devicePixelRatioF());
+@@ -1484,7 +1484,17 @@
+             int id=x["id"].toInt();
+             QPushButton* b=new QPushButton(x["mine"].toBool()?"Waiting…":"Join",openT);
+             b->setProperty(x["mine"].toBool()?"ghost":"pri",true); b->setProperty("sm",true);
+-            QObject::connect(b,&QPushButton::clicked,this,[this,id]{ ctx.openGame(id); });
++            const bool mine=x["mine"].toBool();
++            QObject::connect(b,&QPushButton::clicked,this,[this,id,mine]{
++                if(mine){ ctx.openGame(id); return; }          // my own table: just open it
++                // audit fix: the lobby "Join" button only opened the table as a spectator; it now takes the seat
++                ctx.api->post("join",QJsonObject{{"id",id}},[this](const QJsonObject& o,const QString& err){
++                    if(!err.isEmpty()){ QMessageBox::warning(this,"Join",err); return; }
++                    if(o["spectate"].toBool())ctx.status("Table is full — you are spectating.");
++                    else ctx.status("You took the seat — good luck!");
++                    ctx.openGame(o["id"].toInt());
++                });
++            });
+             openT->setCellWidget(r,4,b);
+         }
+         if(arr.isEmpty()){ openT->setRowCount(1); openT->setRowHeight(0,40);
+@@ -1598,7 +1608,7 @@
+             QLabel* rt=new QLabel(f); rt->setFont(monoFont(15,true)); rt->setAlignment(Qt::AlignCenter); rt->setStyleSheet("color:#ffcf7d;");
+             QLabel* wl=new QLabel(f); wl->setFont(monoFont(8)); wl->setAlignment(Qt::AlignCenter); wl->setProperty("muted",true);
+             pv->addWidget(medal); pv->addWidget(nm); pv->addWidget(rt); pv->addWidget(wl);
+-            podMedal[i]=medal; podName[i]=nm; podRating[i]=rt; podWl[i]=wl; pod.append(f); }
++            podMedal[i]=medal; podName[i]=nm; podRating[i]=rt; podWl[i]=wl; pod->addWidget(f,1); }
+         QSplitter* sp=new QSplitter(Qt::Horizontal,this);
+         QFrame* ladderCard=new QFrame(sp); ladderCard->setObjectName("card");
+         QVBoxLayout* lv=new QVBoxLayout(ladderCard); lv->setContentsMargins(14,12,14,14); lv->setSpacing(9);
+@@ -1791,7 +1801,7 @@
+         const QString vals[6]={QString::number(ctx.me->rating),QString("%1/%2/%3").arg(ctx.me->w).arg(ctx.me->l).arg(ctx.me->d),
+             fmtN(ctx.me->credits),QString::number(ctx.me->gp),
+             ctx.me->gp?QString::number(ctx.me->w*100/ctx.me->gp)+"%":"—",
+-            QString::number(qMax(1,(nowMs()-ctx.me->created)/86400000))};
++            QString::number(qMax<qint64>(1,(nowMs()-ctx.me->created)/86400000))};
+         const QString caps[6]={"RATING","W / L / D","CREDITS","GAMES","WIN RATE","DAYS IN HALL"};
+         for(int i=0;i<6;++i){ statV[i]->setText(vals[i]); statC[i]->setText(caps[i]); }
+         claimBox->setVisible(ctx.me->guest);
