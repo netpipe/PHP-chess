@@ -192,7 +192,7 @@ final class Eng{
     if($m['fl']==='e'){ $cs=$t+($c==='w'?8:-8); $cap[]=$b[$cs]; $b[$cs]=''; }
     elseif($target!==''){ $cap[]=$target; }
     $b[$t]=$m['p']!==''?($c==='w'?strtoupper($m['p']):strtolower($m['p'])):$p;
-    if($m['fl']==='c'){ if($t%8===6){$b[$t-1]=$b[$t+1];$b[$t+1]='';}else{$b[$t+1]=$b[$t-2];$b[$t-2]='';} }
+    if($m['fl']==='c'||$m['fl']==='C'){ if($t%8===6){$b[$t-1]=$b[$t+1];$b[$t+1]='';}else{$b[$t+1]=$b[$t-2];$b[$t-2]='';} }   // 'C' = O-O-O: the rook used to stay on a1/a8
     if($v==='atomic'&&count($cap)>0){
       $exp[]=$p;$b[$t]='';$r=intdiv($t,8);$ff=$t%8;
       foreach(self::K8 as[$dr,$df]){ $rr=$r+$dr;$q=$ff+$df; if($rr<0||$rr>7||$q<0||$q>7)continue; $n=$rr*8+$q;$np=$b[$n];
@@ -1847,6 +1847,7 @@ async function sendMove(m){
 boardEl.addEventListener('pointerdown',e=>{
   if(S.promo)return;
   const i=idxAt(e);if(i<0)return;
+  if(S.review>=0&&S.game&&S.game.status==='active'){S.review=-1;renderGame(null);toast('Back to the live board','info',1600);return;}
   if(!myTurnLive())return;
   const b=currentBoardStr();const p=b[i];
   const mine=p&&p!=='.'&&((S.game.my==='w')===(p===p.toUpperCase()));
@@ -1910,6 +1911,7 @@ function ingest(r,fromMove,myMove){
     if(!optimistic)lastRemote=rec;
   });
   S.legal=r.legal||[];
+  if(S.review>=0&&newRecs.length&&r.status==='active'&&r.my===r.turn){S.review=-1;toast('Your move - back to the live board','info',2200);}
   S.clock={cw:r.cw,cb:r.cb,turn:r.turn,base:r.base,active:r.status==='active',at:performance.now()};
   renderGame(lastRemote);
   renderChat($('game-chat'),r.chat||[],'game');

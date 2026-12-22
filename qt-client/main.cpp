@@ -974,6 +974,8 @@ private:
         myColor = my=="w"?'w':(my=="b"?'b':'s');
         if(!orientationSet){ flip=(myColor=='b'); orientationSet=true; board->setFlip(flip); }
         turn=o["turn"].toString();
+        // looking back at old moves must not block playing: a new move that makes it my turn returns to the live board
+        if(review>=0&&allMoves.size()>prevLen&&o["status"].toString()=="active"&&turn==QString(myColor)){ review=-1; ctx.status("Your move - back to the live board"); }
         cw=(qint64)o["cw"].toDouble(); cb=(qint64)o["cb"].toDouble();
         clocksActive=o["status"].toString()=="active"; sync.restart();
         applyTheme();
